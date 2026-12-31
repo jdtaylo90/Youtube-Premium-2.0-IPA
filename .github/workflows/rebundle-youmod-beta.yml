@@ -1,0 +1,110 @@
+name: Make YouMod Beta IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - .github/workflows/rebundle-youmod-beta.yml
+
+permissions:
+  contents: read
+
+jobs:
+  rebundle:
+    name: Rebundle isolated YouMod 2.1 beta
+    runs-on: macos-latest
+    timeout-minutes: 30
+
+    env:
+      SOURCE_URL: "https://github.com/mrdrvt99/YouProEXTRA/releases/download/youmod-ipa3/YouMod_21.51.1_2.1.ipa"
+      SOURCE_SHA256: "9698ec857473fea912fed91434c2f7e7414fa69b06f86d13b5a294ccaf9fd9a7"
+      YOUTUBE_VERSION: "21.51.1"
+      APP_NAME: "YouMod Beta"
+      BUNDLE_ID: "com.jdtaylo90.youmodbeta"
+      OUTPUT_IPA: "YouMod-Beta_21.51.1_v2.1-beta.ipa"
+
+    steps:
+      - name: Download and verify community beta IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 --show-error \
+            --output YouMod-beta-original.ipa "$SOURCE_URL"
+          echo "$SOURCE_SHA256  YouMod-beta-original.ipa" | shasum -a 256 -c -
+          unzip -tqq YouMod-beta-original.ipa
+
+      - name: Inspect source app and extensions
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, plistlib, zipfile
+          with zipfile.ZipFile("YouMod-beta-original.ipa") as z:
+              apps = [p for p in z.namelist()
+                      if p.startswith("Payload/") and p.endswith(".app/Info.plist")
+                      and p.count("/") == 2]
+              assert len(apps) == 1, f"Unexpected app structure: {apps}"
+              info = plistlib.loads(z.read(apps[0]))
+              version = str(info.get("CFBundleShortVersionString", ""))
+              print("Source app ID:", info.get("CFBundleIdentifier"))
+              print("Source YouTube version:", version)
+              assert version.startswith(os.environ["YOUTUBE_VERSION"]), (
+                  f"Unexpected source version: {version}"
+              )
+              extensions = [p for p in z.namelist() if p.endswith(".appex/Info.plist")]
+              print("Source app extensions:", len(extensions))
+              with open("source-extension-count.txt", "w") as f:
+                  f.write(str(len(extensions)))
+          PY
+
+      - name: Install cyan IPA repackager
+        shell: bash
+        run: |
+          set -euo pipefail
+          pipx install --force https://github.com/asdfzxcvbn/pyzule-rw/archive/main.zip
+
+      - name: Rebundle with separate beta identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          cyan \
+            -i YouMod-beta-original.ipa \
+            -o "$OUTPUT_IPA" \
+            -n "$APP_NAME" \
+            -b "$BUNDLE_ID"
+
+      - name: Verify beta identity and retained app extensions
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, plistlib, zipfile
+          with zipfile.ZipFile(os.environ["OUTPUT_IPA"]) as z:
+              assert z.testzip() is None, "Rebundled IPA archive is corrupted"
+              apps = [p for p in z.namelist()
+                      if p.startswith("Payload/") and p.endswith(".app/Info.plist")
+                      and p.count("/") == 2]
+              assert len(apps) == 1, f"Unexpected app structure: {apps}"
+              info = plistlib.loads(z.read(apps[0]))
+              appid = info.get("CFBundleIdentifier")
+              assert appid == os.environ["BUNDLE_ID"], f"Wrong bundle ID: {appid}"
+              name = info.get("CFBundleDisplayName", info.get("CFBundleName"))
+              assert name == os.environ["APP_NAME"], f"Wrong display name: {name}"
+              with open("source-extension-count.txt") as f:
+                  expected = int(f.read())
+              extensions = [p for p in z.namelist() if p.endswith(".appex/Info.plist")]
+              assert len(extensions) == expected, (
+                  f"App extensions lost: {expected} -> {len(extensions)}"
+              )
+              print(f"Verified: {name}, {appid}, {len(extensions)} extensions")
+          PY
+
+      - name: Upload beta IPA as a private run artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: YouMod-Beta-21.51.1-IPA
+          path: ${{ env.OUTPUT_IPA }}
+          retention-days: 90
+          if-no-files-found: error
